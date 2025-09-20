@@ -29,20 +29,19 @@ namespace DrugiZadatak.Server
             httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("PrviZadatakApp/1.0");
         }
 
-        public void Start()
+        public async Task StartAsync()
         {
             httpListener.Start();
             Logger.Log($"Web server pokrenut na {_appSettings.GetListenerPrefix()}");
 
             while (true)
             {
-                var context = httpListener.GetContext();
-                ThreadPool.QueueUserWorkItem(HandleRequest, context);
+                var context = await httpListener.GetContextAsync();
+                _ = Task.Run(() => HandleRequestAsync(context));
             }
         }
-        private void HandleRequest(object? state)
+        private async Task HandleRequestAsync(HttpListenerContext context)
         {
-            var context = (HttpListenerContext)state!;
             var request = context.Request;
 
             string? owner = request.QueryString["owner"];
@@ -53,25 +52,20 @@ namespace DrugiZadatak.Server
             if (_cache.TryGet(customQuery, out var cached))
             {
                 Logger.Log("Pronadjen u kesu");
-                RespondWithJson(context, new { commits = cached });
+                await RespondWithJsonAsync(context, new { commits = cached });
                 return;
             }
             try
             {
                 var url = _appSettings.GetApiUrl(owner, repo);
-                var response = httpClient.GetAsync(url).Result;
+                var response = await httpClient.GetAsync(url);
                 if (!response.IsSuccessStatusCode)
                 {
                     string? errMessage = null;
-                    var errJson = response.Content.ReadAsStringAsync().Result;
-                    using var docErr = JsonDocument.Parse(errJson);
-                    if (docErr.RootElement.TryGetProperty("error", out var err))
-                    {
-                        errMessage = err.GetProperty("message").GetString();
-                    }
+                    string errJson = await response.Content.ReadAsStringAsync();
                     throw new GitAPIException($"Git API greska: {response.StatusCode}", (int)response.StatusCode, errMessage);
                 }
-                var json = response.Content.ReadAsStringAsync().Result;
+                var json = await response.Content.ReadAsStringAsync();
                 using var doc = JsonDocument.Parse(json);
                 int totalCommits = 0;
 
@@ -84,17 +78,17 @@ namespace DrugiZadatak.Server
                 }
                 _cache.Add(customQuery, totalCommits);
                 Logger.Log("Odgovor dobijen i kesiran");
-                RespondWithJson(context, new { comits = totalCommits });
+                await RespondWithJsonAsync(context, new { commits = totalCommits });
 
             }
             catch (GitAPIException ex)
             {
                 Logger.Log($"Greska: {ex.ApiMessage}");
                 context.Response.StatusCode = ex.StatusCode;
-                RespondWithText(context, ex.Message);
+                await RespondWithTextAsync(context, ex.Message);
             }
         }
-        private void RespondWithJson(HttpListenerContext context, object? content)
+        private async Task RespondWithJsonAsync(HttpListenerContext context, object? content)
         {
             var options = new JsonSerializerOptions
             {
@@ -104,16 +98,18 @@ namespace DrugiZadatak.Server
             byte[] buffer = JsonSerializer.SerializeToUtf8Bytes(content, options);
             context.Response.ContentType = "application/json";
             context.Response.ContentLength64 = buffer.Length;
-            context.Response.OutputStream.Write(buffer, 0, buffer.Length);
-            context.Response.OutputStream.Close();
+            await context.Response.OutputStream.WriteAsync(buffer, 0, buffer.Length);
+            await context.Response.OutputStream.FlushAsync();
+            context.Response.Close();
         }
-        private void RespondWithText(HttpListenerContext context, string content)
+        private async Task RespondWithTextAsync(HttpListenerContext context, string content)
         {
             byte[] buffer = System.Text.Encoding.UTF8.GetBytes(content);
             context.Response.ContentType = "text/plain";
             context.Response.ContentLength64 = buffer.Length;
-            context.Response.OutputStream.Write(buffer, 0, buffer.Length);
-            context.Response.OutputStream.Close();
+            await context.Response.OutputStream.WriteAsync(buffer, 0, buffer.Length);
+            await context.Response.OutputStream.FlushAsync();
+            context.Response.Close();
         }
     }
 }
